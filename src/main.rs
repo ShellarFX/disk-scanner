@@ -782,7 +782,7 @@ fn format_duration(d: Duration) -> String {
 
 /// Reveal a path in the system file explorer.
 /// - macOS: `open -R` (selects the file in Finder)
-/// - Windows: `explorer /select,"path"` (must use canonical backslash paths)
+/// - Windows: `explorer /select,"path"` via cmd /C to avoid quoting issues
 /// - Linux: opens the parent directory
 fn reveal_path(path: &Path) {
     use std::process::Command;
@@ -790,14 +790,14 @@ fn reveal_path(path: &Path) {
     if cfg!(target_os = "macos") {
         let _ = Command::new("open").arg("-R").arg(path).spawn();
     } else if cfg!(target_os = "windows") {
-        // Canonicalize to get a proper absolute path with backslashes.
-        // If that fails (e.g. permission denied), fall back to the original.
-        let resolved = std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf());
-        // explorer.exe needs: /select,"C:\full\path\to\item"
-        // The comma and path must be one argument, path must be quoted.
-        let _ = Command::new("explorer")
-            .arg(format!("/select,\"{}\"", resolved.display()))
+        // Use cmd /C so we control the exact command string.
+        // Rust's Command auto-quotes args which breaks explorer's /select, syntax.
+        // Strip \\?\ UNC prefix that canonicalize adds — explorer doesn't understand it.
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_str = resolved.display().to_string();
+        let path_str = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+        let _ = Command::new("cmd")
+            .args(["/C", &format!("explorer /select,\"{}\"", path_str)])
             .spawn();
     } else {
         if let Some(parent) = path.parent() {

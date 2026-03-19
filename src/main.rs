@@ -782,7 +782,7 @@ fn format_duration(d: Duration) -> String {
 
 /// Reveal a path in the system file explorer.
 /// - macOS: `open -R` (selects the file in Finder)
-/// - Windows: `explorer /select,"path"` via cmd /C to avoid quoting issues
+/// - Windows: uses raw_arg to pass `/select,path` exactly as explorer expects
 /// - Linux: opens the parent directory
 fn reveal_path(path: &Path) {
     use std::process::Command;
@@ -790,18 +790,30 @@ fn reveal_path(path: &Path) {
     if cfg!(target_os = "macos") {
         let _ = Command::new("open").arg("-R").arg(path).spawn();
     } else if cfg!(target_os = "windows") {
-        // Use cmd /C so we control the exact command string.
-        // Rust's Command auto-quotes args which breaks explorer's /select, syntax.
-        // Strip \\?\ UNC prefix that canonicalize adds — explorer doesn't understand it.
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let path_str = resolved.display().to_string();
-        let path_str = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-        let _ = Command::new("cmd")
-            .args(["/C", &format!("explorer /select,\"{}\"", path_str)])
-            .spawn();
+        reveal_path_windows(path);
     } else {
         if let Some(parent) = path.parent() {
             let _ = opener::open(parent);
         }
     }
 }
+
+#[cfg(windows)]
+fn reveal_path_windows(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    // Strip \\?\ UNC prefix that canonicalize adds — explorer doesn't understand it.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = resolved.display().to_string();
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+
+    // raw_arg passes the string directly to CreateProcess without Rust adding extra quotes.
+    // explorer.exe expects exactly: /select,"C:\path with spaces\file"
+    let _ = Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", clean_path))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn reveal_path_windows(_path: &Path) {}

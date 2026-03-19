@@ -6,9 +6,6 @@ on:
       - "v*"
   workflow_dispatch:
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 permissions:
   contents: write
 
@@ -30,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -42,16 +39,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev
-
-      - name: Set Linux features
-        if: runner.os == 'Linux'
-        run: |
-          cat >> Cargo.toml << 'TOML'
-
-          # Enable Wayland/X11 for Linux builds
-          [target.'cfg(target_os = "linux")'.dependencies]
-          iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "wayland", "x11", "linux-theme-detection"] }
-          TOML
 
       - uses: Swatinem/rust-cache@v2
         with:

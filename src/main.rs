@@ -1,8 +1,12 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod scanner;
 
 use iced::futures::channel::mpsc;
-use iced::widget::{button, column, container, progress_bar, row, rule, scrollable, text};
-use iced::{Element, Length, Task, Theme};
+use iced::widget::{
+    button, column, container, progress_bar, row, rule, scrollable, text, Space,
+};
+use iced::{color, Element, Length, Task, Theme};
 use scanner::{DirEntry, ScanPhase, ScanProgress, scan_with_progress};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,9 +17,13 @@ fn main() -> iced::Result {
     iced::application(DiskScanner::boot, DiskScanner::update, DiskScanner::view)
         .title("Disk Scanner")
         .theme(DiskScanner::theme)
-        .window_size((900.0, 600.0))
+        .window_size((1000.0, 700.0))
         .run()
 }
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum Message {
@@ -25,7 +33,12 @@ enum Message {
     CancelScan,
     NavigateInto(PathBuf),
     NavigateUp,
+    RevealInExplorer(PathBuf),
 }
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct DiskScanner {
@@ -45,6 +58,10 @@ impl DiskScanner {
     fn theme(&self) -> Theme {
         Theme::Dark
     }
+
+    // ---------------------------------------------------------------------------
+    // Update
+    // ---------------------------------------------------------------------------
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -98,18 +115,38 @@ impl DiskScanner {
                 }
             }
             Message::NavigateInto(path) => {
-                if let Some(current) = &self.current_path {
-                    self.history.push(current.clone());
-                }
-                self.current_path = Some(path);
+                self.navigate_to(path);
             }
             Message::NavigateUp => {
                 if let Some(prev) = self.history.pop() {
                     self.current_path = Some(prev);
                 }
             }
+            Message::RevealInExplorer(path) => {
+                reveal_path(&path);
+            }
         }
         Task::none()
+    }
+
+    /// Navigate to `target`, rebuilding history as the path from root to target's parent.
+    fn navigate_to(&mut self, target: PathBuf) {
+        if let Some(root) = &self.root {
+            let root_path = &root.path;
+            self.history.clear();
+            // Build history: each ancestor between root (inclusive) and target (exclusive)
+            if let Ok(suffix) = target.strip_prefix(root_path) {
+                let mut accumulated = root_path.clone();
+                for component in suffix.components() {
+                    self.history.push(accumulated.clone());
+                    accumulated = accumulated.join(component);
+                }
+                // The last accumulated == target, which becomes current_path (not in history)
+            }
+            self.current_path = Some(target);
+        } else {
+            self.current_path = Some(target);
+        }
     }
 
     fn find_entry<'a>(root: &'a DirEntry, target: &PathBuf) -> Option<&'a DirEntry> {
@@ -124,45 +161,22 @@ impl DiskScanner {
         None
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        let header = row![
-            text("Disk Scanner").size(24),
-            if self.scanning {
-                button("Cancel")
-                    .on_press(Message::CancelScan)
-                    .padding([8, 16])
-                    .style(button::danger)
-            } else {
-                button("Select Folder")
-                    .on_press(Message::SelectFolder)
-                    .padding([8, 16])
-            },
-        ]
-        .spacing(20)
-        .align_y(iced::Alignment::Center);
+    // ---------------------------------------------------------------------------
+    // View — top level
+    // ---------------------------------------------------------------------------
 
+    fn view(&self) -> Element<'_, Message> {
         let content: Element<Message> = if self.scanning {
             self.view_scanning()
         } else if let (Some(root), Some(current_path)) = (&self.root, &self.current_path) {
             if let Some(entry) = Self::find_entry(root, current_path) {
-                self.view_directory(entry, root)
+                self.view_results(entry, root)
             } else {
                 text("Directory not found").into()
             }
         } else if let Some(progress) = &self.progress {
             if progress.phase == ScanPhase::Cancelled {
-                column![
-                    text("Scan cancelled").size(18),
-                    text(format!(
-                        "Scanned {} files, {} dirs ({}) before cancellation",
-                        format_count(progress.files_found),
-                        format_count(progress.dirs_found),
-                        format_size(progress.bytes_found),
-                    ))
-                    .size(14),
-                ]
-                .spacing(8)
-                .into()
+                self.view_cancelled(progress)
             } else {
                 self.view_welcome()
             }
@@ -170,45 +184,89 @@ impl DiskScanner {
             self.view_welcome()
         };
 
-        container(
-            column![header, rule::horizontal(1), content]
-                .spacing(15)
-                .padding(20),
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // ---------------------------------------------------------------------------
+    // Welcome screen
+    // ---------------------------------------------------------------------------
+
+    fn view_welcome(&self) -> Element<'_, Message> {
+        let logo = text("Disk Scanner").size(32);
+        let subtitle = text("Analyze disk space usage").size(14).color(color!(0x888888));
+
+        let scan_btn = button(
+            row![text("Scan Folder").size(16)]
+                .padding([4, 12])
+                .align_y(iced::Alignment::Center),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
+        .on_press(Message::SelectFolder)
+        .padding([10, 24]);
+
+        container(
+            column![logo, subtitle, Space::new().height(20), scan_btn,]
+                .spacing(8)
+                .align_x(iced::Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
         .into()
     }
 
-    fn view_welcome(&self) -> Element<'_, Message> {
-        column![
-            text("Welcome to Disk Scanner").size(20),
-            text("Select a folder to analyze disk space usage.").size(14),
-        ]
-        .spacing(10)
+    // ---------------------------------------------------------------------------
+    // Cancelled screen
+    // ---------------------------------------------------------------------------
+
+    fn view_cancelled(&self, progress: &ScanProgress) -> Element<'_, Message> {
+        let info = format!(
+            "Scanned {} files, {} dirs ({}) before cancellation",
+            format_count(progress.files_found),
+            format_count(progress.dirs_found),
+            format_size(progress.bytes_found),
+        );
+
+        container(
+            column![
+                text("Scan cancelled").size(20),
+                text(info).size(14).color(color!(0x888888)),
+                Space::new().height(16),
+                button("New Scan")
+                    .on_press(Message::SelectFolder)
+                    .padding([8, 20]),
+            ]
+            .spacing(8)
+            .align_x(iced::Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
         .into()
     }
+
+    // ---------------------------------------------------------------------------
+    // Scanning screen
+    // ---------------------------------------------------------------------------
 
     fn view_scanning(&self) -> Element<'_, Message> {
         let Some(progress) = &self.progress else {
-            return column![
-                text("Starting scan...").size(16),
-                progress_bar(0.0..=1.0, 0.0),
-            ]
-            .spacing(10)
+            return container(
+                column![text("Starting scan...").size(16), progress_bar(0.0..=1.0, 0.0),]
+                    .spacing(12)
+                    .width(400),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
             .into();
         };
 
         let elapsed = progress.elapsed;
-        let elapsed_str = format_duration(elapsed);
-
         let rate = if elapsed.as_secs_f64() > 0.0 {
             (progress.files_found + progress.dirs_found) as f64 / elapsed.as_secs_f64()
         } else {
             0.0
         };
-
-        let current_display = truncate_path(&progress.current_path, 80);
 
         let phase_label = match &progress.phase {
             ScanPhase::Counting => "Scanning (parallel)...",
@@ -216,12 +274,10 @@ impl DiskScanner {
             _ => "Scanning...",
         };
 
-        // Progress fraction based on bytes scanned vs disk used
         let (fraction, pct_text) = if progress.disk_used_bytes > 0
             && matches!(progress.phase, ScanPhase::Counting)
         {
-            let frac =
-                (progress.bytes_found as f64 / progress.disk_used_bytes as f64).min(1.0);
+            let frac = (progress.bytes_found as f64 / progress.disk_used_bytes as f64).min(1.0);
             (frac as f32, format!("{:.1}%", frac * 100.0))
         } else if matches!(progress.phase, ScanPhase::Building) {
             (1.0, "100%".to_string())
@@ -229,160 +285,304 @@ impl DiskScanner {
             (0.0, "0.0%".to_string())
         };
 
-        let stats_row1 = row![
-            stat_box("Files Found", &format_count(progress.files_found)),
-            stat_box("Directories", &format_count(progress.dirs_found)),
-            stat_box("Size Found", &format_size(progress.bytes_found)),
-        ]
-        .spacing(15);
-
-        let stats_row2 = row![
-            stat_box("Elapsed", &elapsed_str),
-            stat_box("Scan Rate", &format!("{:.0} entries/s", rate)),
-            stat_box("Errors", &format_count(progress.errors)),
-        ]
-        .spacing(15);
-
-        let stats_row3 = row![
-            stat_box("Disk Total", &format_size(progress.disk_total_bytes)),
-            stat_box("Disk Used", &format_size(progress.disk_used_bytes)),
-            stat_box("Disk Free", &format_size(progress.disk_free_bytes)),
-        ]
-        .spacing(15);
-
-        // Fixed-width percentage text so the progress bar doesn't jitter
-        let progress_row = row![
-            text(pct_text).size(14).width(60),
-            progress_bar(0.0..=1.0, fraction),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
-
-        column![
+        let progress_section = column![
             text(phase_label).size(18),
-            progress_row,
-            stats_row1,
-            stats_row2,
-            stats_row3,
-            rule::horizontal(1),
             row![
-                text("Current:").size(12),
-                text(current_display).size(12),
+                text(pct_text.clone()).size(13).width(50),
+                progress_bar(0.0..=1.0, fraction),
             ]
-            .spacing(6),
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
         ]
-        .spacing(12)
+        .spacing(8);
+
+        let stats = row![
+            mini_stat("Files", &format_count(progress.files_found)),
+            mini_stat("Dirs", &format_count(progress.dirs_found)),
+            mini_stat("Size", &format_size(progress.bytes_found)),
+            mini_stat("Rate", &format!("{:.0}/s", rate)),
+            mini_stat("Time", &format_duration(elapsed)),
+            mini_stat("Errors", &format_count(progress.errors)),
+        ]
+        .spacing(4);
+
+        let disk_stats = row![
+            mini_stat("Disk", &format_size(progress.disk_total_bytes)),
+            mini_stat("Used", &format_size(progress.disk_used_bytes)),
+            mini_stat("Free", &format_size(progress.disk_free_bytes)),
+        ]
+        .spacing(4);
+
+        let current = truncate_path(&progress.current_path, 90);
+
+        let cancel_btn = button(text("Cancel").size(13))
+            .on_press(Message::CancelScan)
+            .padding([6, 16])
+            .style(button::danger);
+
+        container(
+            column![
+                progress_section,
+                Space::new().height(8),
+                stats,
+                disk_stats,
+                rule::horizontal(1),
+                text(current).size(11).color(color!(0x666666)),
+                Space::new().height(4),
+                cancel_btn,
+            ]
+            .spacing(6)
+            .width(600)
+            .align_x(iced::Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(20)
         .into()
     }
 
-    fn view_directory(&self, entry: &DirEntry, root: &DirEntry) -> Element<'_, Message> {
-        let nav = row![
-            if !self.history.is_empty() {
-                button("Back")
-                    .on_press(Message::NavigateUp)
-                    .padding([6, 12])
+    // ---------------------------------------------------------------------------
+    // Results screen — main browser
+    // ---------------------------------------------------------------------------
+
+    fn view_results<'a>(&'a self, entry: &'a DirEntry, root: &'a DirEntry) -> Element<'a, Message> {
+        // -- Top bar: new scan + breadcrumbs
+        let top_bar = self.view_top_bar(entry);
+
+        // -- Info strip
+        let info_strip = self.view_info_strip(entry, root);
+
+        // -- Column header
+        let col_header = container(
+            row![
+                text("Name").size(11).width(Length::FillPortion(5)),
+                text("Size").size(11).width(Length::FillPortion(2)),
+                text("% of parent").size(11).width(Length::FillPortion(2)),
+                text("").size(11).width(Length::FillPortion(3)),
+            ]
+            .spacing(8)
+            .padding([0, 12]),
+        )
+        .style(|_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(color!(0x1a1a2e))),
+            ..Default::default()
+        })
+        .padding([6, 0]);
+
+        // -- File list
+        let file_list = self.view_file_list(entry);
+
+        // -- Bottom status bar
+        let status_bar = self.view_status_bar(entry);
+
+        column![top_bar, info_strip, col_header, file_list, status_bar,]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_top_bar<'a>(&'a self, entry: &'a DirEntry) -> Element<'a, Message> {
+        let new_scan_btn = button(text("Scan").size(12))
+            .on_press(Message::SelectFolder)
+            .padding([5, 14]);
+
+        let up_btn = if !self.history.is_empty() {
+            button(text("Up").size(12))
+                .on_press(Message::NavigateUp)
+                .padding([5, 14])
+        } else {
+            button(text("Up").size(12)).padding([5, 14])
+        };
+
+        let reveal_btn = button(text("Reveal").size(12))
+            .on_press(Message::RevealInExplorer(entry.path.clone()))
+            .padding([5, 14]);
+
+        // Breadcrumb trail
+        let breadcrumbs = self.view_breadcrumbs(entry);
+
+        container(
+            row![new_scan_btn, up_btn, reveal_btn, breadcrumbs,]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(color!(0x111122))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_breadcrumbs<'a>(&'a self, _entry: &'a DirEntry) -> Element<'a, Message> {
+        let mut parts: Vec<Element<Message>> = Vec::new();
+
+        let (Some(root), Some(current)) = (&self.root, &self.current_path) else {
+            return row![].into();
+        };
+
+        // Build breadcrumb segments from the path hierarchy between root and current.
+        // e.g. root=/Users, current=/Users/admin/Documents =>
+        //   segments: [("/Users", "Users"), ("/Users/admin", "admin"), ("/Users/admin/Documents", "Documents")]
+        let root_path = &root.path;
+        let suffix = current.strip_prefix(root_path).unwrap_or(Path::new(""));
+        let mut accumulated = root_path.clone();
+
+        // Collect all segments: (full_path, display_name)
+        let mut segments: Vec<(PathBuf, String)> = Vec::new();
+
+        // Root segment
+        let root_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| root_path.display().to_string());
+        segments.push((root_path.clone(), root_name));
+
+        // Intermediate + current segments
+        for component in suffix.components() {
+            accumulated = accumulated.join(component);
+            let name = component.as_os_str().to_string_lossy().to_string();
+            segments.push((accumulated.clone(), name));
+        }
+
+        let last_idx = segments.len().saturating_sub(1);
+
+        for (i, (seg_path, seg_name)) in segments.iter().enumerate() {
+            if i > 0 {
+                parts.push(
+                    text("/")
+                        .size(12)
+                        .color(color!(0x555555))
+                        .into(),
+                );
+            }
+
+            if i == last_idx {
+                // Current level — non-clickable, highlighted
+                parts.push(
+                    text(seg_name.clone())
+                        .size(12)
+                        .color(color!(0x88aaff))
+                        .into(),
+                );
             } else {
-                button("Back").padding([6, 12])
-            },
-            text(entry.path.display().to_string()).size(14),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+                // Ancestor — clickable
+                parts.push(
+                    button(text(seg_name.clone()).size(12))
+                        .on_press(Message::NavigateInto(seg_path.clone()))
+                        .padding([2, 6])
+                        .style(button::text)
+                        .into(),
+                );
+            }
+        }
+
+        scrollable(row(parts).spacing(2).align_y(iced::Alignment::Center))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default(),
+            ))
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn view_info_strip<'a>(&'a self, entry: &'a DirEntry, root: &'a DirEntry) -> Element<'a, Message> {
+        let pct_of_root = if root.size > 0 {
+            format!("{:.1}%", entry.size as f64 / root.size as f64 * 100.0)
+        } else {
+            "-".to_string()
+        };
+
+        let pct_of_disk = self
+            .progress
+            .as_ref()
+            .map(|p| {
+                if p.disk_used_bytes > 0 {
+                    format!(
+                        "{:.1}%",
+                        entry.size as f64 / p.disk_used_bytes as f64 * 100.0
+                    )
+                } else {
+                    "-".to_string()
+                }
+            })
+            .unwrap_or("-".to_string());
+
+        let disk_info = self
+            .progress
+            .as_ref()
+            .map(|p| {
+                format!(
+                    "Disk: {} total, {} free",
+                    format_size(p.disk_total_bytes),
+                    format_size(p.disk_free_bytes),
+                )
+            })
+            .unwrap_or_default();
 
         let scan_time = self
             .progress
             .as_ref()
-            .map(|p| format_duration(p.elapsed))
+            .map(|p| format!("Scanned in {}", format_duration(p.elapsed)))
             .unwrap_or_default();
 
-        let summary_row = row![
-            stat_box("Total Size", &format_size(entry.size)),
-            stat_box("Files", &format_count(entry.file_count)),
-            stat_box("Subdirs", &format_count(entry.dir_count)),
-            stat_box(
-                "% of Scanned",
-                &if root.size > 0 {
-                    format!("{:.1}%", entry.size as f64 / root.size as f64 * 100.0)
-                } else {
-                    "N/A".to_string()
-                }
-            ),
+        let left = row![
+            info_chip("Size", &format_size(entry.size)),
+            info_chip("Files", &format_count(entry.file_count)),
+            info_chip("Dirs", &format_count(entry.dir_count)),
+            info_chip("% Root", &pct_of_root),
+            info_chip("% Disk", &pct_of_disk),
         ]
-        .spacing(15);
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
 
-        let disk_row = if let Some(p) = &self.progress {
-            row![
-                stat_box("Disk Total", &format_size(p.disk_total_bytes)),
-                stat_box("Disk Used", &format_size(p.disk_used_bytes)),
-                stat_box("Disk Free", &format_size(p.disk_free_bytes)),
-                stat_box(
-                    "% of Disk Used",
-                    &if p.disk_used_bytes > 0 {
-                        format!("{:.1}%", entry.size as f64 / p.disk_used_bytes as f64 * 100.0)
-                    } else {
-                        "N/A".to_string()
-                    }
-                ),
-            ]
-            .spacing(15)
-        } else {
-            row![].spacing(15)
-        };
+        let right = row![
+            text(disk_info).size(11).color(color!(0x666666)),
+            text(scan_time).size(11).color(color!(0x666666)),
+        ]
+        .spacing(16)
+        .align_y(iced::Alignment::Center);
 
-        let errors_line: Element<Message> = if entry.error_count > 0 {
-            text(format!(
-                "{} permission/read errors in this tree",
-                entry.error_count
-            ))
-            .size(12)
-            .into()
-        } else {
-            text("").size(1).into()
-        };
-
-        let col_header = container(
-            row![
-                text("Name").size(12).width(Length::FillPortion(4)),
-                text("Size").size(12).width(Length::FillPortion(1)),
-                text("%").size(12).width(Length::FillPortion(1)),
-                text("Proportion").size(12).width(Length::FillPortion(2)),
-            ]
-            .spacing(10),
+        container(
+            row![left, Space::new().width(Length::Fill), right]
+                .align_y(iced::Alignment::Center)
+                .spacing(8),
         )
-        .padding([4, 8]);
-
-        // Children are already sorted by size desc from tree build
-        let items: Element<Message> = if entry.children.is_empty() {
-            text("Empty directory").size(14).into()
-        } else {
-            let rows: Vec<Element<Message>> = entry
-                .children
-                .iter()
-                .take(200)
-                .map(|child| self.view_entry_row(child, entry.size))
-                .collect();
-
-            scrollable(column(rows).spacing(1))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
-
-        let mut col = column![
-            nav, summary_row, disk_row, errors_line, rule::horizontal(1), col_header, items
-        ]
-        .spacing(8)
+        .padding([6, 12])
         .width(Length::Fill)
-        .height(Length::Fill);
-
-        if !scan_time.is_empty() {
-            col = col.push(text(format!("Scan completed in {scan_time}")).size(11));
-        }
-
-        col.into()
+        .style(|_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(color!(0x0d0d1a))),
+            ..Default::default()
+        })
+        .into()
     }
 
-    fn view_entry_row(&self, child: &DirEntry, parent_size: u64) -> Element<'_, Message> {
+    fn view_file_list<'a>(&'a self, entry: &'a DirEntry) -> Element<'a, Message> {
+        if entry.children.is_empty() {
+            return container(
+                text("Empty directory")
+                    .size(14)
+                    .color(color!(0x666666)),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        }
+
+        let rows: Vec<Element<Message>> = entry
+            .children
+            .iter()
+            .take(500)
+            .map(|child| self.view_file_row(child, entry.size))
+            .collect();
+
+        scrollable(column(rows))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_file_row<'a>(&'a self, child: &'a DirEntry, parent_size: u64) -> Element<'a, Message> {
         let fraction = if parent_size > 0 {
             child.size as f32 / parent_size as f32
         } else {
@@ -390,56 +590,141 @@ impl DiskScanner {
         };
         let pct = fraction * 100.0;
 
-        let icon = if child.is_dir { "D" } else { "F" };
-
-        let detail = if child.is_dir {
-            format!(
-                "{} | {} files, {} dirs",
-                format_size(child.size),
-                format_count(child.file_count),
-                format_count(child.dir_count),
-            )
+        let type_indicator = if child.is_dir {
+            text("D").size(10).color(color!(0x5588cc))
         } else {
-            format_size(child.size)
+            text("F").size(10).color(color!(0x666666))
         };
 
-        let label = row![
-            text(format!("[{icon}] {}", child.name)).width(Length::FillPortion(4)),
-            text(detail).width(Length::FillPortion(1)),
-            text(format!("{pct:.1}%")).width(Length::FillPortion(1)),
-            progress_bar(0.0..=1.0, fraction).length(Length::FillPortion(2)),
-        ]
-        .spacing(10)
-        .align_y(iced::Alignment::Center);
+        let name_text = text(&child.name).size(13);
+
+        let name_col = row![type_indicator, name_text]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .width(Length::FillPortion(5));
+
+        let size_text = if child.is_dir {
+            text(format!(
+                "{}  ({} items)",
+                format_size(child.size),
+                format_count(child.file_count + child.dir_count),
+            ))
+            .size(12)
+        } else {
+            text(format_size(child.size)).size(12)
+        };
+
+        let size_col = container(size_text).width(Length::FillPortion(2));
+
+        let pct_text = text(format!("{pct:.1}%")).size(12).color(if pct > 50.0 {
+            color!(0xff6666)
+        } else if pct > 20.0 {
+            color!(0xffaa44)
+        } else if pct > 5.0 {
+            color!(0xcccccc)
+        } else {
+            color!(0x777777)
+        });
+
+        let pct_col = container(pct_text).width(Length::FillPortion(2));
+
+        let bar = progress_bar(0.0..=1.0, fraction)
+            .length(Length::FillPortion(3))
+            .girth(14);
+
+        let reveal_btn = button(text("Reveal").size(10))
+            .on_press(Message::RevealInExplorer(child.path.clone()))
+            .padding([2, 8]);
+
+        let content = row![name_col, size_col, pct_col, bar, reveal_btn]
+            .spacing(8)
+            .padding([5, 12])
+            .align_y(iced::Alignment::Center);
 
         if child.is_dir {
-            button(label)
+            button(content)
                 .on_press(Message::NavigateInto(child.path.clone()))
                 .width(Length::Fill)
-                .padding([4, 8])
+                .padding(0)
                 .style(button::text)
                 .into()
         } else {
-            container(label)
-                .width(Length::Fill)
-                .padding([4, 8])
-                .into()
+            container(content).width(Length::Fill).into()
         }
+    }
+
+    fn view_status_bar<'a>(&'a self, entry: &'a DirEntry) -> Element<'a, Message> {
+        let errors = if entry.error_count > 0 {
+            format!("{} errors", entry.error_count)
+        } else {
+            String::new()
+        };
+
+        let item_count = format!(
+            "{} items ({} shown)",
+            entry.children.len(),
+            entry.children.len().min(500)
+        );
+
+        container(
+            row![
+                text(item_count.clone()).size(11).color(color!(0x666666)),
+                Space::new().width(Length::Fill),
+                text(errors).size(11).color(color!(0xcc4444)),
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([4, 12])
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(color!(0x111122))),
+            ..Default::default()
+        })
+        .into()
     }
 }
 
-fn stat_box<'a>(label: &str, value: &str) -> Element<'a, Message> {
+// ---------------------------------------------------------------------------
+// Reusable components
+// ---------------------------------------------------------------------------
+
+fn mini_stat<'a>(label: &str, value: &str) -> Element<'a, Message> {
     container(
         column![
-            text(label.to_string()).size(11),
-            text(value.to_string()).size(16),
+            text(label.to_string()).size(10).color(color!(0x666666)),
+            text(value.to_string()).size(14),
         ]
-        .spacing(2),
+        .spacing(1),
     )
-    .padding([8, 12])
+    .padding([4, 10])
     .width(Length::Fill)
     .into()
 }
+
+fn info_chip<'a>(label: &str, value: &str) -> Element<'a, Message> {
+    container(
+        row![
+            text(format!("{label}:")).size(11).color(color!(0x666666)),
+            text(value.to_string()).size(11),
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([3, 8])
+    .style(|_theme: &Theme| container::Style {
+        background: Some(iced::Background::Color(color!(0x1a1a2e))),
+        border: iced::Border {
+            radius: 4.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
 
 fn truncate_path(path: &Path, max_chars: usize) -> String {
     let s = path.display().to_string();
@@ -454,7 +739,6 @@ fn truncate_path(path: &Path, max_chars: usize) -> String {
 }
 
 fn format_size(bytes: u64) -> String {
-    // Decimal (SI) units — matches macOS Finder, Disk Utility, and Apple conventions.
     const KB: u64 = 1_000;
     const MB: u64 = 1_000 * KB;
     const GB: u64 = 1_000 * MB;
@@ -493,5 +777,31 @@ fn format_duration(d: Duration) -> String {
         format!("{}.{}s", secs, d.subsec_millis() / 100)
     } else {
         format!("{}ms", d.as_millis())
+    }
+}
+
+/// Reveal a path in the system file explorer.
+/// - macOS: `open -R` (selects the file in Finder)
+/// - Windows: `explorer /select,"path"` (must use canonical backslash paths)
+/// - Linux: opens the parent directory
+fn reveal_path(path: &Path) {
+    use std::process::Command;
+
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    } else if cfg!(target_os = "windows") {
+        // Canonicalize to get a proper absolute path with backslashes.
+        // If that fails (e.g. permission denied), fall back to the original.
+        let resolved = std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf());
+        // explorer.exe needs: /select,"C:\full\path\to\item"
+        // The comma and path must be one argument, path must be quoted.
+        let _ = Command::new("explorer")
+            .arg(format!("/select,\"{}\"", resolved.display()))
+            .spawn();
+    } else {
+        if let Some(parent) = path.parent() {
+            let _ = opener::open(parent);
+        }
     }
 }

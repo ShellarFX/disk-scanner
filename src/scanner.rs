@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,7 +75,6 @@ struct EntryState {
     size: u64,
 }
 
-/// Per-directory state (unused, but required by trait).
 #[derive(Debug, Default, Clone)]
 struct ReadState;
 
@@ -88,7 +86,6 @@ impl ClientState for ScanClientState {
     type DirEntryState = EntryState;
 }
 
-/// Shared atomic counters for lock-free progress from parallel workers.
 struct SharedCounters {
     files: AtomicU64,
     dirs: AtomicU64,
@@ -97,7 +94,6 @@ struct SharedCounters {
     done: AtomicBool,
 }
 
-/// Compact flat entry.
 struct FlatEntry {
     parent: Arc<Path>,
     name: Box<OsStr>,
@@ -111,7 +107,11 @@ impl FlatEntry {
     }
 }
 
-/// Query disk space info for the filesystem containing `path` via statvfs.
+// ---------------------------------------------------------------------------
+// Platform-specific: disk info
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
 fn get_disk_info(path: &Path) -> DiskInfo {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
@@ -127,14 +127,97 @@ fn get_disk_info(path: &Path) -> DiskInfo {
             let stat = stat.assume_init();
             let block_size = stat.f_frsize as u64;
             let total = stat.f_blocks as u64 * block_size;
-            let free = stat.f_bavail as u64 * block_size; // available to non-root
-            let used = total.saturating_sub(free); // matches Finder: used = total - available
+            let free = stat.f_bavail as u64 * block_size;
+            let used = total.saturating_sub(free);
             DiskInfo { total, used, free }
         } else {
             DiskInfo { total: 0, used: 0, free: 0 }
         }
     }
 }
+
+#[cfg(windows)]
+fn get_disk_info(path: &Path) -> DiskInfo {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    let root = path
+        .ancestors()
+        .last()
+        .unwrap_or(path)
+        .to_path_buf();
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut free_available: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+
+    unsafe {
+        if GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_available as *mut u64),
+            Some(&mut total as *mut u64),
+            Some(&mut total_free as *mut u64),
+        )
+        .is_ok()
+        {
+            let used = total.saturating_sub(free_available);
+            DiskInfo {
+                total,
+                used,
+                free: free_available,
+            }
+        } else {
+            DiskInfo { total: 0, used: 0, free: 0 }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn get_disk_info(_path: &Path) -> DiskInfo {
+    DiskInfo { total: 0, used: 0, free: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Platform-specific: file size
+// ---------------------------------------------------------------------------
+
+/// Get actual disk usage for a file.
+/// Unix: st_blocks * 512 (accounts for sparse files, APFS clones, compression).
+/// Windows: metadata.len() (logical size — Windows doesn't expose allocation easily).
+fn file_disk_usage(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks() * 512
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// Get inode for a directory (used for APFS firmlink deduplication on macOS).
+/// Returns None on platforms without inode support.
+#[cfg(unix)]
+fn dir_inode(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.ino())
+}
+
+#[cfg(not(unix))]
+fn dir_inode(_meta: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Scanner
+// ---------------------------------------------------------------------------
 
 pub fn scan_with_progress(
     path: PathBuf,
@@ -193,8 +276,6 @@ pub fn scan_with_progress(
     let worker_path = current_path.clone();
 
     // Track seen directory inodes to avoid double-counting via APFS firmlinks.
-    // On macOS, /Users and /System/Volumes/Data/Users share the same inode —
-    // without this, the scanner traverses both and counts all data twice.
     let seen_dirs: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
     let seen_dirs_ref = seen_dirs.clone();
 
@@ -214,22 +295,19 @@ pub fn scan_with_progress(
                     }
                     let child_path = child.parent_path.join(&child.file_name);
                     if child.file_type.is_dir() {
-                        // Check inode to detect firmlinks (APFS duplicate mounts).
-                        // If we've seen this inode before, skip the directory entirely.
                         if let Ok(meta) = std::fs::symlink_metadata(&child_path) {
-                            let ino = meta.ino();
-                            let mut seen = seen_dirs_ref.lock().unwrap();
-                            if !seen.insert(ino) {
-                                // Already visited this directory via another path — skip it.
-                                child.read_children_path = None;
-                                return;
+                            if let Some(ino) = dir_inode(&meta) {
+                                let mut seen = seen_dirs_ref.lock().unwrap();
+                                if !seen.insert(ino) {
+                                    child.read_children_path = None;
+                                    return;
+                                }
                             }
                         }
                         cref.dirs.fetch_add(1, Ordering::Relaxed);
                     } else if child.file_type.is_file() {
-                        // Use st_blocks * 512 for actual disk usage.
                         let size = std::fs::symlink_metadata(&child_path)
-                            .map(|m| m.blocks() * 512)
+                            .map(|m| file_disk_usage(&m))
                             .unwrap_or(0);
                         child.client_state = EntryState { size };
                         cref.files.fetch_add(1, Ordering::Relaxed);
@@ -241,7 +319,6 @@ pub fn scan_with_progress(
             });
         });
 
-    // Phase 1: consume the parallel walk, collect flat entries.
     let mut flat_entries: Vec<FlatEntry> = Vec::with_capacity(100_000);
 
     for result in walker {
@@ -259,7 +336,6 @@ pub fn scan_with_progress(
                 if entry.file_type.is_symlink() {
                     continue;
                 }
-                // Skip directories that were pruned (firmlink duplicates)
                 if entry.file_type.is_dir() && entry.read_children_path.is_none() && entry.depth > 0
                 {
                     continue;
@@ -286,7 +362,6 @@ pub fn scan_with_progress(
         return;
     }
 
-    // Phase 2: build tree
     *current_phase.lock().unwrap() = ScanPhase::Building;
 
     let tree = build_tree(&path, &flat_entries);
@@ -321,7 +396,6 @@ fn make_progress(
     }
 }
 
-/// Build a DirEntry tree from flat entries using HashMap for O(1) parent lookup.
 fn build_tree(root_path: &Path, flat: &[FlatEntry]) -> DirEntry {
     let mut path_to_idx: HashMap<PathBuf, usize> = HashMap::with_capacity(flat.len() / 4);
     let mut nodes: Vec<DirEntry> = Vec::with_capacity(flat.len() / 4);
